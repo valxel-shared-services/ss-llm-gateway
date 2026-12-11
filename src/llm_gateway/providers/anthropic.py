@@ -45,6 +45,20 @@ class AnthropicAdapter:
         data = res.json()
         return Result(status=res.status_code, body=data, usage=data.get("usage") or {})
 
+    async def batch(
+        self, method: str, path: str, headers: dict[str, str], body: dict[str, Any] | None = None
+    ) -> httpx.Response:
+        """Message Batches: create (POST ""), retrieve (GET "/<id>"), cancel (POST "/<id>/cancel")
+        and results (GET "/<id>/results", JSON lines). Only the credential changes."""
+        await self._ready()
+        return await self.client.request(
+            method,
+            f"{self.provider.base_url}/v1/messages/batches{path}",
+            json=body,
+            headers=self._headers(headers),
+            timeout=600,
+        )
+
     async def count_tokens(self, body: dict[str, Any], headers: dict[str, str]) -> Result:
         await self._ready()
         url, out = self._target("count_tokens", body)
