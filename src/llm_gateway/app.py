@@ -45,7 +45,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from . import telemetry
 from .audit import Actor, Auditor, AuditUnavailable, Outcome, make_sink
-from .budget import MemoryBudget, OverBudget, Reservation, shared, worst_case_usd
+from .budget import MemoryBudget, OverBudget, Reservation, day, shared, worst_case_usd
 from .ledger import REDACTIONS, REQUESTS, Ledger
 from .policy import Caller, Operation, Policy, load_policy
 from .providers import Adapter, Result, retrieval
@@ -188,6 +188,9 @@ def create_app(
             state["sessions"] = SessionStore()
             state["budget"] = MemoryBudget(state["sessions"])
             state["state"] = "memory"
+        # shortcut: batches are known to the replica that sent them; run batch callers against one
+        # replica (session affinity) until this moves into Postgres beside the budget.
+        state["batches"] = {}
         yield
         await state["client"].aclose()
 
@@ -257,11 +260,18 @@ def create_app(
         return (found[0], found[1], None) if found else None
 
     async def admit(
-        request: Request, operation: Operation, texts: tuple[str, ...] = (), reserve: bool = True
+        request: Request,
+        operation: Operation,
+        texts: tuple[str, ...] = (),
+        reserve: bool = True,
+        body: Any = None,
+        price_factor: float = 1.0,
     ) -> Admitted | Response:
         """The rules every route applies, in order, then the audit record. Returns the request to
         send, or the refusal to return. `texts` are the fields that embeddings and rerank send.
-        `reserve`: hold the call's worst-case cost against the budgets (not for free calls)."""
+        `reserve`: hold the call's worst-case cost against the budgets (not for free calls).
+        `body`: one request of a batch, checked as if it had come on its own, and held at the batch
+        price (`price_factor`)."""
         pol: Policy = state["policy"]
         found = caller_of(request)
         if found is None:
@@ -273,7 +283,8 @@ def create_app(
             )
         caller_name, caller, sess = found
         try:
-            body = await request.json()
+            if body is None:
+                body = await request.json()
         except ValueError:
             return error(400, "invalid_request_error", "body must be JSON")
         if not isinstance(body, dict):
@@ -377,7 +388,10 @@ def create_app(
             output = 0 if not cap_field else int(body.get(cap_field) or caller.max_tokens)
             try:
                 reservation = state["budget"].reserve(
-                    caller_name, caller.budget_usd_per_day, worst_case_usd(pol, model, body, output), sess
+                    caller_name,
+                    caller.budget_usd_per_day,
+                    worst_case_usd(pol, model, body, output) * price_factor,
+                    sess,
                 )
             except OverBudget as over:
                 return refuse(
@@ -675,6 +689,180 @@ def create_app(
         except httpx.HTTPError as exc:
             return unreachable(a, exc)
         return settle(a, res, "responses")
+
+    def owned(request: Request, batch_id: str) -> dict[str, Any] | Response:
+        """The batch, if the caller sent it. Another caller's batch is as unknown as a missing one."""
+        found = caller_of(request)
+        if found is None or found[2] is not None:
+            return error(401, "authentication_error", "batches take a caller's own gateway key")
+        b: dict[str, Any] | None = state["batches"].get(batch_id)
+        if b is None or b["caller"] != found[0]:
+            return error(404, "not_found_error", f"no batch {batch_id} sent by this caller")
+        return b
+
+    def batch_view(request: Request, data: dict[str, Any]) -> JSONResponse:
+        """The provider's answer, with results_url pointing here: the SDK fetches results from it,
+        and only the gateway holds the provider key."""
+        if data.get("results_url"):
+            data["results_url"] = str(request.url_for("batch_results", batch_id=data["id"]))
+        return JSONResponse(data)
+
+    @app.post("/v1/messages/batches")
+    async def create_batch(request: Request) -> Response:
+        """Message Batches: every request in the batch passes the same rules as a single call
+        (caller, model, data class, redaction, audit) and the batch goes out only if all do. Each
+        request's worst-case cost, at the batch price, is charged when the batch is sent, since a
+        batch can run for 24 hours; the difference is refunded when its results are read."""
+        pol: Policy = state["policy"]
+        found = caller_of(request)
+        if found is not None and found[2] is not None:
+            return error(
+                400, "invalid_request_error", "batches take a caller's own gateway key, not a session token"
+            )
+        try:
+            raw = await request.json()
+        except ValueError:
+            return error(400, "invalid_request_error", "body must be JSON")
+        items = raw.get("requests") if isinstance(raw, dict) else None
+        if not isinstance(items, list) or not items:
+            return error(400, "invalid_request_error", "requests must be a non-empty list")
+        if len(items) > pol.max_batch_requests:
+            return error(
+                400, "invalid_request_error", f"{len(items)} requests; the cap is {pol.max_batch_requests}"
+            )
+        ids = [i.get("custom_id") if isinstance(i, dict) else None for i in items]
+        if not all(isinstance(x, str) and x for x in ids) or len(set(ids)) != len(ids):
+            return error(400, "invalid_request_error", "each request needs a unique custom_id")
+        admitted: list[tuple[str, Admitted]] = []
+
+        def let_go() -> None:
+            for _, done in admitted:
+                release(done)
+
+        for custom_id, item in zip([str(x) for x in ids], items, strict=True):
+            params = item.get("params")
+            if not isinstance(params, dict) or params.get("stream"):
+                let_go()
+                return error(
+                    400,
+                    "invalid_request_error",
+                    f"request {custom_id}: params must be a non-streaming message",
+                )
+            a = await admit(request, "messages", body=params, price_factor=pol.batch_price_factor)
+            if not isinstance(a, Admitted):
+                let_go()
+                detail = json.loads(bytes(a.body)).get("error", {})
+                return error(
+                    a.status_code,
+                    detail.get("type", "invalid_request_error"),
+                    f"request {custom_id}: {detail.get('message', '')}",
+                )
+            admitted.append((custom_id, a))
+        providers = {a.provider_name for _, a in admitted}
+        ad = adapter(admitted[0][1].provider_name)
+        if (
+            len(providers) > 1
+            or not isinstance(ad, AnthropicAdapter)
+            or isinstance(ad, (VertexAdapter, FoundryAdapter))
+        ):
+            let_go()
+            return error(
+                400,
+                "invalid_request_error",
+                "a batch must go to one Anthropic provider; this one cannot take batches",
+            )
+        headers = {k: v for k, v in request.headers.items()}
+        body = {"requests": [{"custom_id": cid, "params": a.body} for cid, a in admitted]}
+        try:
+            res = await ad.batch("POST", "", headers, body)
+        except httpx.HTTPError as exc:
+            let_go()
+            return error(502, "api_error", f"provider unreachable: {type(exc).__name__}")
+        data = res.json()
+        if res.status_code >= 400:
+            let_go()
+            return JSONResponse(data, status_code=res.status_code)
+        record: dict[str, Any] = {
+            "caller": admitted[0][1].caller_name,
+            "provider": admitted[0][1].provider_name,
+            "settled": False,
+            "items": {},
+        }
+        for cid, a in admitted:
+            output = int(a.body.get("max_tokens") or a.caller.max_tokens)
+            charged = worst_case_usd(pol, a.model, a.body, output) * pol.batch_price_factor
+            day_ = a.reservation.day if a.reservation is not None else ""
+            charge(a, charged)
+            record["items"][cid] = {
+                "model": a.model,
+                "request_id": a.request_id,
+                "labels": a.labels,
+                "charged": charged,
+                "day": day_,
+            }
+        state["batches"][data["id"]] = record
+        REQUESTS.labels(pol.product, record["caller"], "batch_sent").inc()
+        return batch_view(request, data)
+
+    def provider_of(b: dict[str, Any]) -> AnthropicAdapter:
+        return AnthropicAdapter(state["policy"].providers[b["provider"]], state["client"])
+
+    async def relay_batch(request: Request, batch_id: str, method: str, path: str) -> Response:
+        b = owned(request, batch_id)
+        if not isinstance(b, dict):
+            return b
+        res = await provider_of(b).batch(method, path, dict(request.headers))
+        if res.status_code >= 400:
+            return JSONResponse(res.json(), status_code=res.status_code)
+        return batch_view(request, res.json())
+
+    @app.get("/v1/messages/batches/{batch_id}")
+    async def get_batch(request: Request, batch_id: str) -> Response:
+        return await relay_batch(request, batch_id, "GET", f"/{batch_id}")
+
+    @app.post("/v1/messages/batches/{batch_id}/cancel")
+    async def cancel_batch(request: Request, batch_id: str) -> Response:
+        return await relay_batch(request, batch_id, "POST", f"/{batch_id}/cancel")
+
+    @app.get("/v1/messages/batches/{batch_id}/results", name="batch_results")
+    async def batch_results(request: Request, batch_id: str) -> Response:
+        """The results, as the provider sends them (JSON lines). The first read after the batch has
+        ended records each answered request's usage and real cost in the ledger, and refunds what
+        was charged beyond it; a request that errored, expired or was cancelled is refunded whole."""
+        b = owned(request, batch_id)
+        if not isinstance(b, dict):
+            return b
+        res = await provider_of(b).batch("GET", f"/{batch_id}/results", dict(request.headers))
+        if res.status_code >= 400:
+            return JSONResponse(res.json(), status_code=res.status_code)
+        if not b["settled"]:
+            b["settled"] = True
+            pol: Policy = state["policy"]
+            for line in res.text.splitlines():
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                item = b["items"].get(entry.get("custom_id"))
+                if item is None:
+                    continue
+                result = entry.get("result") or {}
+                cost = 0.0
+                if result.get("type") == "succeeded":
+                    usage = (result.get("message") or {}).get("usage") or {}
+                    cost = state["ledger"].record(
+                        caller=b["caller"],
+                        model=item["model"],
+                        provider=b["provider"],
+                        usage=usage,
+                        request_id=item["request_id"],
+                        labels={**item["labels"], "batch": batch_id},
+                        factor=pol.batch_price_factor,
+                    )
+                refund = Reservation(str(uuid.uuid4()), b["caller"], item["day"] or day(), "", 0.0)
+                state["budget"].settle(refund, cost - item["charged"], called=False)
+            REQUESTS.labels(pol.product, b["caller"], "batch_settled").inc()
+        return Response(res.content, media_type="application/x-jsonl")
 
     @app.post("/v1/messages")
     async def messages(request: Request) -> Response:

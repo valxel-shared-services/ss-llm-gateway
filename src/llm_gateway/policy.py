@@ -143,6 +143,9 @@ class Policy(BaseModel):
     data_classes: dict[str, DataClassRule] = Field(default_factory=dict)
     callers: dict[str, Caller]
     pricing: dict[str, Price] = Field(default_factory=dict)  # model glob -> price
+    # What a call sent through the Message Batches API costs, as a share of the price above.
+    batch_price_factor: float = Field(default=0.5, gt=0, le=1)
+    max_batch_requests: int = Field(default=10_000, gt=0)
 
     @field_validator("callers")
     @classmethod

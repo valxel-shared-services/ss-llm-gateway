@@ -86,6 +86,30 @@ comes back as the Messages API's events, text as it arrives and each tool call w
 Usage is asked for in the last chunk (`stream_options.include_usage`); a provider that ignores it
 is recorded with no tokens.
 
+## Message Batches
+
+Large offline jobs (Recover mapping a whole estate, eval runs) send their requests as a batch at
+the provider's batch price. Callers use the SDK as usual:
+`client.messages.batches.create(...)`, `.retrieve(id)`, `.results(id)`, `.cancel(id)`.
+
+- **Same rules per request.** Every request in a batch passes the checks a single call does:
+  caller, model, data class and provider, redaction, the `max_tokens` cap, and an audit record. The
+  batch goes out only if every request passes; a refusal names the request's `custom_id`.
+- **One Anthropic provider.** All requests must route to the same provider of `type: anthropic`.
+  Vertex AI and Foundry batches are not supported here yet.
+- **Charged when sent, settled when read.** A batch can run for 24 hours, longer than a
+  reservation lives, so each request's worst-case cost at the batch price
+  (`batch_price_factor`, default 0.5) is charged against the daily budget when the batch is sent.
+  The first read of the results records each answered request's real cost in the ledger (labelled
+  with the batch id) and refunds the difference; a request that errored, expired or was cancelled
+  is refunded whole.
+- **Private to the caller.** Only the caller that sent a batch can read, cancel or fetch it.
+  Session tokens can't send batches.
+- **`results_url` points at the gateway,** since only the gateway holds the provider key.
+- **One replica for now.** A batch is known to the replica that sent it, so batch callers need
+  session affinity until batches move into Postgres beside the budget. `max_batch_requests`
+  (default 10,000) caps a batch's size.
+
 ## Run it
 
 ```bash
@@ -161,6 +185,7 @@ callers:
 | --- | --- |
 | `POST /v1/messages` | Anthropic Messages API |
 | `POST /v1/messages/count_tokens` | Anthropic token counting |
+| `POST /v1/messages/batches`, `GET /v1/messages/batches/{id}`, `POST .../{id}/cancel`, `GET .../{id}/results` | Message Batches (above): the caller's own key only |
 | `POST /v1/sessions` | Mint a session token: `{budget_usd, ttl_s, data_class, models?, labels?}` → `{id, token, expires_at, ...}`. The caller's own key only, and only with a `sessions` grant |
 | `GET /v1/sessions/{id}`, `DELETE /v1/sessions/{id}` | Read a session's spend, or revoke it (returns what it spent) |
 | `POST /v1/responses` | OpenAI's Responses API, streamed or not, passed through to an OpenAI-type provider (Codex). The same rules as messages: models, the data class's provider rule, redaction of instructions and input, `max_output_tokens` under the caller's cap, budgets, audit, ledger |

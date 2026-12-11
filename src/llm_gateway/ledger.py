@@ -53,8 +53,9 @@ class Ledger:
         usage: dict[str, Any],
         request_id: str,
         labels: dict[str, str],
+        factor: float = 1.0,
     ) -> float:
-        cost = cost_usd(self.policy, model, usage)
+        cost = cost_usd(self.policy, model, usage) * factor
         product = self.policy.product
         for kind in (
             "input_tokens",
