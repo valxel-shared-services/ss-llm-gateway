@@ -1,8 +1,11 @@
 import hashlib
+import json
+from pathlib import Path
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from jsonschema import Draft202012Validator
 
 from llm_gateway.app import create_app
 from llm_gateway.audit import Auditor, MemorySink
@@ -81,3 +84,17 @@ def test_a_policy_cant_let_a_caller_declare_a_class_with_no_rule():
     pol["callers"]["intake-agent"]["data_classes"] = ["phi"]
     with pytest.raises(ValueError, match="no rule"):
         type(policy("general")).model_validate(pol)
+
+
+@pytest.mark.parametrize(
+    ("model", "declared"), [("odd\x00\ud800", ""), ("m" * 5000, ""), ("gpt-5", "top-secret")]
+)
+def test_a_refused_request_is_recorded_whatever_it_sent(client, model, declared):
+    headers = {"x-api-key": KEY, "x-valxel-data-class": declared, "content-type": "application/json"}
+    body = json.dumps({"model": model, "max_tokens": 1, "messages": []})
+    assert client.post("/v1/messages", headers=headers, content=body).status_code == 403
+    [event] = client.sink.events
+    schema = Path(__file__).parents[1] / "contracts/audit/valxel.audit.v1.schema.json"
+    assert not list(Draft202012Validator(json.loads(schema.read_text())).iter_errors(event))
+    text = "".join([*event["data"]["resource"]["ids"], event["data"]["reason"]])
+    assert text.isprintable() and declared in text  # a NUL or a lone surrogate can't be stored

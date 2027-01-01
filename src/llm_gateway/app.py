@@ -83,6 +83,14 @@ def make_auditor(pol: Policy, env: Any = os.environ) -> Auditor:
     )
 
 
+RECORDED_CLASSES = ("general", "payments", "phi")  # the audit schema's
+
+
+def recordable(text: str) -> str:
+    """What a caller sent, as the audit schema and its store accept it: escaped, 300 characters at most."""
+    return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in text[:300])[:300]
+
+
 def labels_of(headers: Any) -> dict[str, str]:
     out: dict[str, str] = {}
     for k, v in headers.items():
@@ -209,11 +217,12 @@ def create_app(
         state["audit"].record(
             action,
             actor=Actor(id=caller, type="agent" if caller != "unknown" else "service"),
-            resource=("model", [model] if model else []),
+            resource=("model", [recordable(model)] if model else []),
             outcome=outcome,
-            reason=reason,
+            reason=recordable(reason),
             details={k: v for k, v in details.items() if v},
-            data_class=data_class,
+            # A refused caller may have declared anything; the reason still says what.
+            data_class=data_class if data_class in RECORDED_CLASSES else "",
         )
 
     def adapter(provider_name: str) -> Adapter:
@@ -314,7 +323,8 @@ def create_app(
                     data_class=data_class or declared,
                     **details,
                 )
-            return error(status, kind, message)
+            # The message quotes the model, which may not be valid UTF-8.
+            return error(status, kind, recordable(message))
 
         if not data_class:
             return refuse(
